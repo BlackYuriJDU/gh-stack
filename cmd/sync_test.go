@@ -2125,6 +2125,123 @@ func TestSync_RemoteAhead_PullsNewBranches(t *testing.T) {
 	assert.Equal(t, []string{"b1", "b2", "b3", "b4", "b5"}, sf.Stacks[0].BranchNames())
 }
 
+// remoteAheadOneBranch writes a local stack b1..b3 and returns a GitHub mock
+// whose remote stack has b4 appended on top.
+func remoteAheadOneBranch(t *testing.T, tmpDir string) *github.MockClient {
+	t.Helper()
+	writeStackFile(t, tmpDir, stack.Stack{
+		ID:    "9",
+		Trunk: stack.BranchRef{Branch: "main"},
+		Branches: []stack.BranchRef{
+			{Branch: "b1", PullRequest: &stack.PullRequestRef{Number: 101}},
+			{Branch: "b2", PullRequest: &stack.PullRequestRef{Number: 102}},
+			{Branch: "b3", PullRequest: &stack.PullRequestRef{Number: 103}},
+		},
+	})
+	return &github.MockClient{
+		ListStacksFn: func() ([]github.RemoteStack, error) {
+			return []github.RemoteStack{{ID: 9, Number: 9, PullRequests: []int{101, 102, 103, 104}}}, nil
+		},
+		GetStackFn: func(int) (*github.RemoteStack, error) {
+			return &github.RemoteStack{ID: 9, Number: 9, PullRequests: []int{101, 102, 103, 104}}, nil
+		},
+		FindPRByNumberFn: prByNumberFinder(map[int]string{101: "b1", 102: "b2", 103: "b3", 104: "b4"}),
+	}
+}
+
+// TestSync_RemoteAhead_AdoptsExistingLocalBranch verifies that a remote-added
+// PR whose head branch already exists locally is adopted into the stack when
+// the local branch has no commits the remote branch lacks: it matches the
+// remote branch, or is behind it (#641).
+func TestSync_RemoteAhead_AdoptsExistingLocalBranch(t *testing.T) {
+	tests := []struct {
+		name     string
+		localSHA string
+	}{
+		{"matches remote", "sha-b4"},
+		{"behind remote", "old-b4"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			tmpDir := t.TempDir()
+			ghMock := remoteAheadOneBranch(t, tmpDir)
+
+			var created, fetched []string
+			mock := newSyncMockNoRebase(tmpDir, "b1")
+			revParse := mock.RevParseFn
+			mock.RevParseFn = func(ref string) (string, error) {
+				if ref == "b4" {
+					return tt.localSHA, nil
+				}
+				return revParse(ref)
+			}
+			isAncestor := mock.IsAncestorFn
+			mock.IsAncestorFn = func(ancestor, descendant string) (bool, error) {
+				if ancestor == "old-b4" {
+					return descendant == "sha-b4", nil
+				}
+				return isAncestor(ancestor, descendant)
+			}
+			mock.CreateBranchFn = func(name, base string) error { created = append(created, name); return nil }
+			mock.FetchBranchesFn = func(_ string, branches []string) error { fetched = append(fetched, branches...); return nil }
+
+			output, err := runSyncCfg(t, mock, func(cfg *config.Config) { cfg.GitHubClientOverride = ghMock })
+			require.NoError(t, err, output)
+
+			assert.NotContains(t, created, "b4", "the existing local branch is adopted, not recreated")
+			assert.Contains(t, fetched, "b4")
+			assert.NotContains(t, output, "already exists")
+			assert.Contains(t, output, "Pulled 1 new branch into the stack")
+			if tt.localSHA != "sha-b4" {
+				assert.Contains(t, output, "Fast-forwarded b4 to sha-b4")
+			}
+
+			sf, err := stack.Load(tmpDir)
+			require.NoError(t, err)
+			assert.Equal(t, []string{"b1", "b2", "b3", "b4"}, sf.Stacks[0].BranchNames())
+		})
+	}
+}
+
+// TestSync_RemoteAhead_LocalBranchWithOwnCommitsAborts verifies that sync does
+// not adopt a local branch with commits that are not on the remote branch, and
+// leaves the stack unchanged.
+func TestSync_RemoteAhead_LocalBranchWithOwnCommitsAborts(t *testing.T) {
+	tmpDir := t.TempDir()
+	ghMock := remoteAheadOneBranch(t, tmpDir)
+
+	var pushed bool
+	mock := newSyncMockNoRebase(tmpDir, "b1")
+	revParse := mock.RevParseFn
+	mock.RevParseFn = func(ref string) (string, error) {
+		if ref == "b4" {
+			return "local-b4", nil
+		}
+		return revParse(ref)
+	}
+	isAncestor := mock.IsAncestorFn
+	mock.IsAncestorFn = func(ancestor, descendant string) (bool, error) {
+		if ancestor == "local-b4" {
+			return false, nil
+		}
+		return isAncestor(ancestor, descendant)
+	}
+	mock.CreateBranchFn = func(name, base string) error {
+		t.Fatalf("CreateBranch must not be called, got %s", name)
+		return nil
+	}
+	mock.PushFn = func(string, []string, bool, bool) error { pushed = true; return nil }
+
+	output, err := runSyncCfg(t, mock, func(cfg *config.Config) { cfg.GitHubClientOverride = ghMock })
+	assert.ErrorIs(t, err, ErrSilent)
+	assert.False(t, pushed)
+	assert.Contains(t, output, "Cannot pull b4 from the remote stack: the local branch b4 has commits that are not on origin/b4")
+
+	sf, err := stack.Load(tmpDir)
+	require.NoError(t, err)
+	assert.Equal(t, []string{"b1", "b2", "b3"}, sf.Stacks[0].BranchNames())
+}
+
 // TestSync_RemoteAhead_QueuedBranchNotPushed verifies that a pulled branch whose
 // PR is in the merge queue has its transient queued state copied from the fresh
 // PR details during reconciliation, so it is not force-pushed by the later push

@@ -2062,6 +2062,25 @@ func ensureLocalBranchFromRemote(cfg *config.Config, remote string, pr *github.P
 	return false, nil
 }
 
+// localBranchWithinRemote reports whether every commit of the local branch is
+// on remoteRef: the two point at the same commit, or the branch is an ancestor
+// of remoteRef. It reports false when either ref cannot be resolved.
+func localBranchWithinRemote(branch, remoteRef string) bool {
+	localSHA, err := git.RevParse(branch)
+	if err != nil || localSHA == "" {
+		return false
+	}
+	remoteSHA, err := git.RevParse(remoteRef)
+	if err != nil || remoteSHA == "" {
+		return false
+	}
+	if localSHA == remoteSHA {
+		return true
+	}
+	isAncestor, err := git.IsAncestor(localSHA, remoteSHA)
+	return err == nil && isAncestor
+}
+
 // remoteReconcileResult reports how reconcileRemoteStack resolved the
 // relationship between the local stack and its tracked remote stack.
 type remoteReconcileResult struct {
@@ -2241,21 +2260,10 @@ func pullRemoteAdditions(cfg *config.Config, sf *stack.StackFile, s *stack.Stack
 	}
 
 	// A remote-added branch must not collide with a branch already tracked by
-	// another local stack, or with an existing local branch we would otherwise
-	// adopt as "pulled" without actually fetching it. Abort rather than persist
-	// duplicate ownership or a stale branch.
+	// another local stack. Abort rather than persist duplicate ownership.
 	for _, pr := range newPRs {
 		if err := sf.ValidateNoDuplicateBranch(pr.HeadRefName); err != nil {
 			cfg.Errorf("Cannot pull %s from the remote stack: %s", pr.HeadRefName, err)
-			return res, ErrSilent
-		}
-		exists, err := git.BranchExists(pr.HeadRefName)
-		if err != nil {
-			cfg.Errorf("failed to check branch %s: %s", pr.HeadRefName, err)
-			return res, ErrSilent
-		}
-		if exists {
-			cfg.Errorf("Cannot pull %s from the remote stack: a local branch with that name already exists", pr.HeadRefName)
 			return res, ErrSilent
 		}
 	}
@@ -2265,6 +2273,28 @@ func pullRemoteAdditions(cfg *config.Config, sf *stack.StackFile, s *stack.Stack
 		newBranchNames[i] = pr.HeadRefName
 	}
 	_ = git.FetchBranches(remote, newBranchNames)
+
+	// An existing local branch with the PR's head name is adopted when it has
+	// nothing the pull request lacks: it is at the fetched remote branch or
+	// behind it, and the fast-forward step brings it up to date. A local branch
+	// with its own commits would lose them or overwrite the pull request, so
+	// abort and leave it to the user.
+	for _, pr := range newPRs {
+		exists, err := git.BranchExists(pr.HeadRefName)
+		if err != nil {
+			cfg.Errorf("failed to check branch %s: %s", pr.HeadRefName, err)
+			return res, ErrSilent
+		}
+		if !exists {
+			continue
+		}
+		if !localBranchWithinRemote(pr.HeadRefName, remote+"/"+pr.HeadRefName) {
+			cfg.Errorf("Cannot pull %s from the remote stack: the local branch %s has commits that are not on %s/%s",
+				pr.HeadRefName, pr.HeadRefName, remote, pr.HeadRefName)
+			cfg.Printf("  Reset or rename the local branch, then run %s again.", cfg.ColorAccent("gh stack sync"))
+			return res, ErrSilent
+		}
+	}
 
 	cfg.Printf("")
 	cfg.Printf("Pulling %d new %s from the remote stack ...",
